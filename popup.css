@@ -24,6 +24,8 @@
      #6c757d だと白地で比 4.69 とぎりぎりだったので、
      文字用の段に落として 6.05 にする（§2-8 の「面用と文字用の2段階」） */
   --text-tertiary: #5f6368;
+  /* 入力欄の見本の文字（プレースホルダ）。ライトはブラウザの既定と同じ色で、白地で 4.61 */
+  --text-placeholder: #757575;
   --border-color: #dadce0;
   /* #1a73e8 は白地でも白抜きでも比 4.51 で、基準ぎりぎりだった。
      Chromebook の液晶はコントラストが弱いので、色相を変えずに1段濃くする。 */
@@ -58,6 +60,8 @@
     --text-primary: #e8eaed;
     --text-secondary: #9aa0a6;
     --text-tertiary: #9aa0a6;
+    /* ブラウザの既定はダークでも #757575 のままで、暗い入力欄の上では比 3.49 しかない */
+    --text-placeholder: #9aa0a6;
     --border-color: #5f6368;
     --primary-color: #8ab4f8;
     --primary-color-hover: #aecbfa;
@@ -256,6 +260,8 @@ html { background-color: var(--bg-color); overscroll-behavior: contain; }
   background-color: var(--bg-color); outline: none; transition: border-color 0.2s;
 }
 .form-group input:focus { border-color: var(--primary-color); border-width: 2px; padding: 11px; }
+/* 「例：ヤフーキッズ」のような見本の文字。ブラウザ任せにすると、ダークで読めない色になる */
+.form-group input::placeholder { color: var(--text-placeholder); opacity: 1; }
 
 .field-hint { font-size: var(--fs-small); color: var(--text-tertiary); margin-top: 4px; margin-bottom: 0; }
 .settings-desc { font-size: var(--fs-small); color: var(--text-secondary); margin-bottom: 16px; line-height: 1.5; }
