@@ -22,7 +22,16 @@
 //   node tools/measure.mjs            … 学校のフィルタリングを再現して測る（既定）
 //   node tools/measure.mjs --online   … 外部への取得を許して測る
 //   node tools/measure.mjs --selftest … 検査自身が壊れていないことを確かめる
-//   node tools/measure.mjs --all      … 通っているものも比の低い順に並べて出す
+//
+// 【ページの中で測るところは、艦隊で共通の scanPage を使う】
+// コントラスト・タップ領域・横へのはみ出しは
+// .claude/skills/giga-measure/scripts/inpage.mjs の scanPage で測る（正本の写し。
+// ここからは直さない。直すなら GIGAyama.github.io/standards/ の側）。
+// 以前ここに手書きしていた測り方は、キャンバスから読んだ色をもう一度アルファで割っていた。
+// getImageData の値はもう割ってあるので 2 度割りになり、半透明の地を実際より明るく読んで
+// コントラストを高く言いすぎていた（3.19 が 4.45 に化ける形）。
+// scanPage は基準に届かないものだけを返すので、通っているものを比の低い順に並べる
+// --all は無くした。
 //
 // 【--selftest がなぜ要るか】
 // 「0件でした」だけでは、基準を満たしているのか、検査が何も見ていないのかを
@@ -34,11 +43,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { scanPage } from '../.claude/skills/giga-measure/scripts/inpage.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OFFLINE = !process.argv.includes('--online');
 const SELFTEST = process.argv.includes('--selftest');
-const SHOW_ALL = process.argv.includes('--all');
+// タップ領域の下限（§2-9）。このリポジトリはずっと 44px で測ってきた
+const TAP_MIN_PX = 44;
 
 // 学校のフィルタリングで塞がれうる宛先。ここを塞いだ状態が「教室の既定値」である。
 const BLOCKED = [
@@ -67,123 +78,19 @@ function serve() {
   return new Promise(r => server.listen(0, '127.0.0.1', () => r(server)));
 }
 
-// --- ブラウザの中で走る計測本体 -------------------------------------------
-const IN_PAGE = /* js */ `(() => {
-  // ⚠️ 色は必ず 1px 実際に塗って読む（§7-2）。
-  //    oklch() / color-mix() を数字で拾うと、どの要素も真っ黒と判定されて
-  //    比が 1.0 付近になり、全部でたらめになる。
-  const cv = document.createElement('canvas');
-  cv.width = cv.height = 1;
-  const ctx = cv.getContext('2d', { willReadFrequently: true });
-  const parse = (s) => {
-    ctx.clearRect(0, 0, 1, 1);
-    ctx.fillStyle = '#000';
-    try { ctx.fillStyle = s; } catch { return [0, 0, 0, 0]; }
-    ctx.fillRect(0, 0, 1, 1);
-    const d = ctx.getImageData(0, 0, 1, 1).data;
-    const a = d[3] / 255;
-    return a === 0 ? [0, 0, 0, 0] : [d[0] / a, d[1] / a, d[2] / a, a];
-  };
-  const lum = ([r, g, b]) => {
-    const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
-    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-  };
-  const ratio = (fg, bg) => {
-    const a = lum(fg), b = lum(bg);
-    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
-  };
-  const over = (fg, bg) => {
-    const a = fg[3];
-    return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a), 1];
-  };
-
-  const visible = (el) => {
-    const cs = getComputedStyle(el);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-  };
-
-  // 背景は「透けていない面」に当たるまで祖先をたどって重ねる。
-  // グラデーションは backgroundColor が透明なので、backgroundImage の
-  // 最初の色を拾う（見ないと「白の上の白＝比1.0」という誤報になる）。
-  const bgOf = (el) => {
-    let acc = [0, 0, 0, 0], node = el;
-    while (node && node.nodeType === 1) {
-      const cs = getComputedStyle(node);
-      let c = parse(cs.backgroundColor);
-      if (c[3] === 0 && cs.backgroundImage !== 'none') {
-        const m = cs.backgroundImage.match(/(rgba?\\([^)]*\\)|#[0-9a-f]{3,8}|oklch\\([^)]*\\)|lab\\([^)]*\\))/i);
-        if (m) c = parse(m[1]);
-      }
-      if (c[3] > 0) acc = acc[3] === 0 ? c : over(acc, c);
-      if (acc[3] >= 0.999) return acc;
-      node = node.parentElement;
-    }
-    return acc[3] === 0 ? [255, 255, 255, 1] : over(acc, [255, 255, 255, 1]);
-  };
-
-  const EMOJI = /[\\u{1F300}-\\u{1FAFF}\\u{2600}-\\u{27BF}\\u{FE0F}\\u{2190}-\\u{21FF}\\u{2B00}-\\u{2BFF}]/u;
-  const sel = (el) => el.tagName.toLowerCase() +
-    (el.id ? '#' + el.id : '') +
-    (el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\\s+/).join('.') : '');
-
-  const contrast = [], all = [];
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  const seen = new Set();
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    const text = n.nodeValue.trim();
-    if (!text) continue;
-    const el = n.parentElement;
-    if (!el || !visible(el)) continue;
-    // 使用不可の状態は WCAG の対象外。濃くすると「押せる」と誤解させる。
-    if (el.closest('[disabled],[aria-disabled="true"]')) continue;
-    // 絵文字はフォント自身の色で描かれ CSS の color が効かない → 誤報になる
-    const stripped = text.replace(EMOJI, '').trim();
-    if (!stripped) continue;
-    const cs = getComputedStyle(el);
-    const bg = bgOf(el);
-    const fg = over(parse(cs.color), bg);
-    const size = parseFloat(cs.fontSize);
-    const weight = parseInt(cs.fontWeight, 10) || 400;
-    const large = size >= 24 || (size >= 18.66 && weight >= 700);
-    const need = large ? 3 : 4.5;
-    const r = ratio(fg, bg);
-    const key = sel(el) + '|' + text.slice(0, 24);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const row = { sel: sel(el), text: text.slice(0, 24), color: cs.color,
-      bg: 'rgb(' + bg.slice(0, 3).map(Math.round).join(',') + ')',
-      size, weight, ratio: +r.toFixed(2), need };
-    all.push(row);
-    if (r < need) contrast.push(row);
-  }
-
-  // タップ領域。疑似要素で当たり判定だけ広げている形（§2-9）を汲む。
-  const taps = [];
-  const INTERACTIVE = 'a[href],button,input:not([type=hidden]),select,textarea,[role=button],[tabindex]:not([tabindex="-1"])';
-  for (const el of document.querySelectorAll(INTERACTIVE)) {
-    if (!visible(el) || el.disabled) continue;
-    const r = el.getBoundingClientRect();
-    let w = r.width, h = r.height;
-    for (const pseudo of ['::after', '::before']) {
-      const p = getComputedStyle(el, pseudo);
-      if (p.content === 'none' || p.position !== 'absolute') continue;
-      const pw = Math.max(parseFloat(p.width) || 0, parseFloat(p.minWidth) || 0);
-      const ph = Math.max(parseFloat(p.height) || 0, parseFloat(p.minHeight) || 0);
-      w = Math.max(w, pw); h = Math.max(h, ph);
-    }
-    if (w < 44 || h < 44) taps.push({ sel: sel(el),
-      label: (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 20),
-      w: +w.toFixed(1), h: +h.toFixed(1) });
-  }
-
+// --- ブラウザの中で測る（共通の scanPage）-----------------------------------
+// 返ってきたものを、この道具の報告の形（sel / w / h …）に直して渡す。
+const measure = async (page) => {
+  const r = await page.evaluate(scanPage, { tapMinPx: TAP_MIN_PX });
   return {
-    contrast, all, taps,
-    scrollW: document.documentElement.scrollWidth,
-    clientW: document.documentElement.clientWidth,
+    contrast: r.contrast.map((c) => ({ sel: c.selector, text: c.text, color: c.color, bg: c.background,
+      size: c.fontSizePx, bold: c.bold, ratio: c.ratio, need: c.required })),
+    taps: r.taps.map((t) => ({ sel: t.selector, label: t.label, w: t.width, h: t.height })),
+    // 「0件でした」が「何も見ていない」ではないことを見分けるための、測った数
+    checked: r.checked,
+    overflow: r.overflow,
   };
-})()`;
+};
 
 // ホバー・フォーカス時の色は、放っておくと一度も測られない。
 // ところが「ボタンに乗せたときだけ白抜きになる」という形は多く、
@@ -296,7 +203,7 @@ const run = async () => {
         // ホバーでしか出ない操作ボタンも測る（見えないから測らない、では見落とす）
         document.querySelectorAll('.item-actions').forEach(e => (e.style.display = 'flex'));
       }, id);
-      per[name] = await page.evaluate(IN_PAGE);
+      per[name] = await measure(page);
     }
 
     // トーストは既定で hidden なので、そのままでは一度も測られない。
@@ -307,7 +214,7 @@ const run = async () => {
         t.className = 'toast ' + k;
         t.textContent = k === 'error' ? '正しい設定ファイルではありません' : '保存しました';
       }, kind);
-      per['toast:' + kind] = await page.evaluate(IN_PAGE);
+      per['toast:' + kind] = await measure(page);
     }
 
     // ホバー／フォーカス状態を当てて測り直す
@@ -318,15 +225,13 @@ const run = async () => {
       document.querySelectorAll('.item-actions').forEach(e => (e.style.display = 'flex'));
     });
     await page.evaluate(HOVER_PROBE);
-    per['hover/focus'] = await page.evaluate(IN_PAGE);
+    per['hover/focus'] = await measure(page);
 
-    // 320px 幅で横スクロールが出ないか
+    // 320px 幅で横スクロールが出ないか（この幅で見るのは、はみ出しだけ。
+    // 文字とタップ領域は上の各画面で測ってある）
     await page.setViewportSize({ width: 320, height: 640 });
     await page.waitForTimeout(150);
-    const narrow = await page.evaluate(() => ({
-      scrollW: document.documentElement.scrollWidth,
-      clientW: document.documentElement.clientWidth,
-    }));
+    const narrow = (await measure(page)).overflow;
 
     // 既定アイコンが実際に絵として出ているか（フィルタリング下での見え方）
     const icons = await page.evaluate(() => {
@@ -346,18 +251,16 @@ const run = async () => {
   for (const [scheme, r] of Object.entries(results)) {
     console.log(`\n===== ${scheme} =====`);
     for (const [view, d] of Object.entries(r.per)) {
-      console.log(`  [${view}] コントラスト未満 ${d.contrast.length}件 / タップ44px未満 ${d.taps.length}件`);
-      for (const c of d.contrast) console.log(`    ✗ ${c.ratio} (要 ${c.need}) ${c.sel} "${c.text}" ${c.color} on ${c.bg} ${c.size}px/${c.weight}`);
+      console.log(`  [${view}] コントラスト未満 ${d.contrast.length}件 / タップ44px未満 ${d.taps.length}件`
+        + `（測った数: 文字 ${d.checked.texts}・押せるもの ${d.checked.taps}）`);
+      for (const c of d.contrast) console.log(`    ✗ ${c.ratio} (要 ${c.need}) ${c.sel} "${c.text}" ${c.color} on ${c.bg} ${c.size}px${c.bold ? '/太字' : ''}`);
       for (const t of d.taps) console.log(`    ✗ ${t.w}×${t.h} ${t.sel} "${t.label}"`);
-      if (SHOW_ALL) {
-        for (const c of [...d.all].sort((a, b) => a.ratio - b.ratio).slice(0, 6)) {
-          console.log(`      ${c.ratio >= c.need ? '·' : '✗'} ${c.ratio} ${c.sel} "${c.text}" ${c.color} on ${c.bg}`);
-        }
-      }
       ng += d.contrast.length + d.taps.length;
     }
-    console.log(`  320px 横スクロール: ${r.narrow.scrollW > r.narrow.clientW ? 'あり ✗ (' + r.narrow.scrollW + '>' + r.narrow.clientW + ')' : 'なし ✓'}`);
-    if (r.narrow.scrollW > r.narrow.clientW) ng++;
+    const wide = r.narrow.scrollWidth > r.narrow.clientWidth;
+    console.log(`  320px 横スクロール: ${wide ? 'あり ✗ (' + r.narrow.scrollWidth + '>' + r.narrow.clientWidth + ')' : 'なし ✓'}`);
+    for (const o of r.narrow.offenders) console.log(`    ✗ 右端 ${o.right}px ${o.selector}`);
+    if (wide) ng++;
     console.log(`  アイコン: ${r.icons.broken}/${r.icons.total} 枚が表示できていない${OFFLINE ? '（フィルタリング再現時）' : ''}`);
     if (r.icons.broken) ng++;
     console.log(`  CSP違反: ${r.csp.length}件 / JSエラー: ${r.errors.length}件`);

@@ -230,7 +230,6 @@ npm test                   # tests/*.test.mjs（lib/ の中核ロジック）
 npm run gate               # 品質ゲート単体
 npm run verify             # 実物の Chrome に読み込ませて確かめる
 npm run measure            # 実ブラウザで表示を測る（学校のフィルタリングを再現）
-npm run measure -- --all   # 通っているものも比の低い順に出す
 npm run measure:online     # 外部への取得を許して測る
 npm run build:icons        # tools/icon-source.png から icons/*.png を作り直す
 ```
